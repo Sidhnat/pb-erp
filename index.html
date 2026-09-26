@@ -1910,16 +1910,20 @@ function sendWhatsAppReminder(smId) {
   const cutoff    = new Date(); cutoff.setDate(cutoff.getDate() - 15);
   const cutoffStr = cutoff.toISOString().slice(0, 10);
 
+  const today = new Date();
   const overdue = APP.parties
     .filter(p => p.salesman_id === smId)
     .map(p => {
-      const out    = getOutstanding(p.id);
+      const out         = getOutstanding(p.id);
       const pmts        = APP.txns.filter(t => t.party_id === p.id && t.type === 'payment');
       const bills       = APP.txns.filter(t => t.party_id === p.id && t.type === 'bill');
-      const lastPmt     = pmts.length  ? pmts.reduce((a,c)  => a.date > c.date ? a : c).date : null;
+      const lastPmtTxn  = pmts.length  ? pmts.reduce((a,c)  => a.date > c.date ? a : c) : null;
       const lastBill    = bills.length ? bills.reduce((a,c) => a.date > c.date ? a : c).date : null;
+      const lastPmt     = lastPmtTxn ? lastPmtTxn.date : null;
+      const lastPmtAmt  = lastPmtTxn ? +lastPmtTxn.amount : null;
       const lastActivity= [lastPmt, lastBill].filter(Boolean).sort().pop() || null;
-      return { name: p.name, out, lastActivity };
+      const daysSincePmt= lastPmt ? Math.floor((today - new Date(lastPmt)) / 86400000) : null;
+      return { name: p.name, out, lastActivity, lastPmt, lastPmtAmt, daysSincePmt };
     })
     .filter(x => x.out > 0 && (!x.lastActivity || x.lastActivity < cutoffStr))
     .sort((a, b) => b.out - a.out);
@@ -1927,11 +1931,14 @@ function sendWhatsAppReminder(smId) {
   if (!overdue.length) { toast('No overdue parties for ' + sm.name, 'warn'); return; }
 
   const total = overdue.reduce((s, x) => s + x.out, 0);
-  const lines = overdue.map((x, i) =>
-    `${i+1}. ${x.name} — ₹${Math.round(x.out).toLocaleString('en-IN')}`
-  ).join('\n');
+  const lines = overdue.map((x, i) => {
+    const pmtInfo = x.daysSincePmt !== null
+      ? `last paid ₹${Math.round(x.lastPmtAmt).toLocaleString('en-IN')} · ${x.daysSincePmt} days ago`
+      : `never paid`;
+    return `${i+1}. ${x.name} — ₹${Math.round(x.out).toLocaleString('en-IN')} (${pmtInfo})`;
+  }).join('\n');
 
-  const msg = `Hi ${sm.name},\n\nFollowing parties have not paid in 15+ days:\n\n${lines}\n\nTotal Overdue: ₹${Math.round(total).toLocaleString('en-IN')}\n\nPlease follow up.\n- Perfect Bathware`;
+  const msg = `Hi ${sm.name},\n\n${overdue.length} ${overdue.length===1?'party has':'parties have'} not paid in 15+ days:\n\n${lines}\n\nTotal Overdue: ₹${Math.round(total).toLocaleString('en-IN')}\n\nPlease follow up.\n- Perfect Bathware`;
   window.open('https://wa.me?text=' + encodeURIComponent(msg), '_blank');
 }
 
