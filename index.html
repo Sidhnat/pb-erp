@@ -95,7 +95,9 @@ let prevParams    = {};
 //  AUTH
 // ════════════════════════════════════════════════════════════
 function mobileToEmail(mobile) {
-  return mobile.replace(/\D/g,'') + '@pb.erp';
+  // Keep letters too: salesman logins like "akash001" must map to akash001@pb.erp,
+  // not collapse to "001@pb.erp". Plain phone numbers map exactly as before.
+  return mobile.trim().toLowerCase().replace(/[^a-z0-9]/g,'') + '@pb.erp';
 }
 
 async function doLogin() {
@@ -430,10 +432,14 @@ reg('dashboard', () => {
             <td class="px-4 py-3 text-right text-indigo-600 font-semibold">${rupees(r.mtdNet)}</td>
             <td class="px-4 py-3 text-right text-green-600">${rupees(r.mtd)}</td>
             <td class="px-4 py-3 text-right ${r.uv>0?'text-red-500 font-bold':''}">${r.uv||'—'}</td>
-            <td class="px-4 py-3">
+            <td class="px-4 py-3 flex flex-col gap-1">
               <button onclick="sendWhatsAppReminder('${r.sm.id}')"
                       class="text-xs bg-green-500 text-white px-2 py-1 rounded-lg hover:bg-green-600 whitespace-nowrap">
-                📱 Remind
+                📱 Overdue
+              </button>
+              <button onclick="sendAllPendingPayments('${r.sm.id}')"
+                      class="text-xs bg-blue-500 text-white px-2 py-1 rounded-lg hover:bg-blue-600 whitespace-nowrap">
+                📋 All Pending
               </button>
             </td>
           </tr>`).join('')}
@@ -1188,7 +1194,13 @@ reg('smDashboard', () => {
 
   return `
   <div class="max-w-2xl mx-auto pb-6">
-    <h2 class="text-xl font-bold mb-4">My Dashboard — ${ME.name}</h2>
+    <div class="flex items-center justify-between mb-4 flex-wrap gap-2">
+      <h2 class="text-xl font-bold">My Dashboard — ${ME.name}</h2>
+      <button onclick="sendAllPendingPayments('${ME.id}')"
+              class="text-sm bg-blue-600 text-white px-3 py-2 rounded-xl hover:bg-blue-700 font-medium whitespace-nowrap">
+        📋 Send All Pending
+      </button>
+    </div>
 
     <!-- KPI Cards -->
     <div class="grid grid-cols-3 gap-3 mb-5">
@@ -1288,21 +1300,140 @@ reg('smDashboard', () => {
 // ════════════════════════════════════════════════════════════
 //  VIEW: SALESMAN — PARTY LIST
 // ════════════════════════════════════════════════════════════
-reg('partyList', () => {
+// List state survives navigating into a party and back.
+let _pl = { q:'', filter:'due', sort:'overdue' };
+
+const PL_FILTERS = [
+  { k:'due',   l:'Due',               test: x => x.ag.total > 0 },
+  { k:'90',    l:'🔴 90+ days',       test: x => x.ag.b90 > 0 },
+  { k:'stale', l:'⏰ No pmt 30d',     test: x => x.ag.total > 0 && (x.daysSincePmt === null || x.daysSincePmt > 30) },
+  { k:'clear', l:'✓ Cleared',         test: x => x.ag.total <= 0 },
+  { k:'all',   l:'All',               test: () => true },
+];
+const PL_SORTS = {
+  overdue: (a,b) => (b.ag.b90-a.ag.b90) || (b.ag.b61-a.ag.b61) || (b.ag.b31-a.ag.b31) || (b.ag.total-a.ag.total),
+  amount:  (a,b) => b.ag.total - a.ag.total,
+  name:    (a,b) => a.p.name.localeCompare(b.p.name),
+};
+
+function partyInfo(p) {
+  const lastPmt = getLastDate(p.id, 'payment');
+  const now = new Date(); now.setHours(0,0,0,0);
+  return { p, ag: calcAging(p.id), lastPmt,
+           daysSincePmt: lastPmt ? daysDiff(now, new Date(lastPmt)) : null };
+}
+
+function myPartyInfos() {
   const pts = ME.role==='admin' ? APP.parties : APP.parties.filter(p=>p.salesman_id===ME.id);
+  return pts.map(partyInfo);
+}
+
+function buildPartyList(infos) {
+  const q = _pl.q.toLowerCase();
+  const f = PL_FILTERS.find(x => x.k === _pl.filter) || PL_FILTERS[0];
+  const shown = infos
+    .filter(f.test)
+    .filter(x => !q || x.p.name.toLowerCase().includes(q) || (x.p.city||'').toLowerCase().includes(q))
+    .sort(PL_SORTS[_pl.sort] || PL_SORTS.overdue);
+  const total = shown.reduce((s,x) => s + Math.max(x.ag.total,0), 0);
+  return `
+    <p class="text-xs text-gray-500 mb-2">Showing <b>${shown.length}</b> parties · <b>${rupees(total)}</b> outstanding</p>
+    <div class="space-y-3">
+      ${shown.map(partyCard).join('') || '<p class="text-center text-gray-400 py-10">No parties match</p>'}
+    </div>`;
+}
+
+function buildPartyChips(infos) {
+  return PL_FILTERS.map(f => {
+    const n = infos.filter(f.test).length;
+    const on = _pl.filter === f.k;
+    return `<button onclick="setPartyFilter('${f.k}')"
+      class="px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap border transition
+             ${on ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'}">
+      ${f.l} <span class="${on?'text-blue-100':'text-gray-400'}">${n}</span></button>`;
+  }).join('');
+}
+
+function renderPartyList() {
+  const infos = myPartyInfos();
+  const list  = document.getElementById('pl-list');
+  const chips = document.getElementById('pl-chips');
+  if (list)  list.innerHTML  = buildPartyList(infos);
+  if (chips) chips.innerHTML = buildPartyChips(infos);
+}
+function setPartyFilter(k) { _pl.filter = k; renderPartyList(); }
+function setPartySort(k)   { _pl.sort = k;   renderPartyList(); }
+function setPartySearch(v) { _pl.q = v;      renderPartyList(); }
+
+reg('partyList', () => {
+  const infos = myPartyInfos();
   return `
   <div class="max-w-2xl mx-auto">
-    <h2 class="text-xl font-bold mb-3">My Parties <span class="text-gray-400 text-sm">(${pts.length})</span></h2>
-    <input type="text" placeholder="Search…" oninput="filterRows(this,'pcard')"
-           class="w-full border rounded-xl px-3 py-2 mb-4 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300">
-    <div class="space-y-3">
-      ${pts.map(p => partyCard(p)).join('') || '<p class="text-center text-gray-400 py-10">No parties assigned</p>'}
+    <h2 class="text-xl font-bold mb-3">My Parties <span class="text-gray-400 text-sm">(${infos.length})</span></h2>
+    <div class="flex gap-2 mb-3">
+      <input type="text" placeholder="🔍 Search party or city…" value="${_pl.q.replace(/"/g,'&quot;')}" oninput="setPartySearch(this.value)"
+             class="flex-1 min-w-0 border rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300">
+      <select onchange="setPartySort(this.value)"
+              class="border rounded-xl px-2 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300">
+        <option value="overdue" ${_pl.sort==='overdue'?'selected':''}>Most overdue</option>
+        <option value="amount"  ${_pl.sort==='amount' ?'selected':''}>Highest due</option>
+        <option value="name"    ${_pl.sort==='name'   ?'selected':''}>A–Z</option>
+      </select>
     </div>
+    <div id="pl-chips" class="flex gap-2 mb-3 overflow-x-auto pb-1">${buildPartyChips(infos)}</div>
+    <div id="pl-list">${buildPartyList(infos)}</div>
   </div>`;
 });
 
-function partyCard(p) {
-  const ag   = calcAging(p.id);
+// ── Party contact (call / WhatsApp) ─────────────────────────
+function partyPhoneDigits(p) {
+  return (p?.phone || '').replace(/\D/g, '');
+}
+function waNumber(p) {
+  const d = partyPhoneDigits(p);
+  if (d.length === 10) return '91' + d;                 // Indian mobile without country code
+  if (d.length === 11 && d[0] === '0') return '91' + d.slice(1);
+  return d.length >= 11 ? d : '';
+}
+function partyReminderMsg(p) {
+  const ag = calcAging(p.id);
+  const over30 = ag.b31 + ag.b61 + ag.b90;
+  return `Dear ${p.name},\n\nThis is a gentle reminder from Perfect Bathware. ` +
+    `Your outstanding balance is ${rupees(ag.total)}` +
+    (over30 > 0 ? `, of which ${rupees(over30)} is more than 30 days old` : '') +
+    `.\n\nKindly arrange the payment at the earliest.\n\nThank you,\n${ME?.name||''}\nPerfect Bathware`;
+}
+function whatsappParty(partyId) {
+  const p = APP.parties.find(x => x.id === partyId);
+  const n = waNumber(p);
+  if (!n) { toast('No valid phone number for this party — ask admin to add it', 'warn'); return; }
+  window.open(`https://wa.me/${n}?text=${encodeURIComponent(partyReminderMsg(p))}`, '_blank');
+}
+function partyContactButtons(p, size = 'sm') {
+  const d = partyPhoneDigits(p);
+  if (!d) return `<span class="text-[11px] text-gray-300">No phone</span>`;
+  const cls = size === 'lg'
+    ? 'flex-1 text-center py-2 rounded-xl text-sm font-semibold'
+    : 'px-3 py-1.5 rounded-xl text-xs font-semibold';
+  return `
+    <a href="tel:${d}" onclick="event.stopPropagation()"
+       class="${cls} bg-blue-50 text-blue-700 hover:bg-blue-100">📞 Call</a>
+    <button onclick="event.stopPropagation();whatsappParty('${p.id}')"
+       class="${cls} bg-emerald-50 text-emerald-700 hover:bg-emerald-100">💬 WhatsApp</button>`;
+}
+
+function lastPaidLabel(x) {
+  const late = x.ag.total > 0 && (x.daysSincePmt === null || x.daysSincePmt > 30);
+  const txt  = x.daysSincePmt === null ? 'Never paid'
+             : x.daysSincePmt === 0    ? 'Paid today'
+             : `Last paid ${x.daysSincePmt}d ago`;
+  return `<span class="${late ? 'text-red-500 font-semibold' : 'text-gray-400'}">${txt}</span>`;
+}
+
+function partyCard(x) {
+  const p  = x.p || x;                    // accepts a partyInfo or a plain party
+  const ag = x.ag || calcAging(p.id);
+  if (!x.p) x = partyInfo(p);
   const chips = [
     ag.b0  > 0 ? `<span class="px-2 py-0.5 rounded text-xs bg-green-100 text-green-700">🟢 ${rupees(ag.b0)}</span>`  : '',
     ag.b31 > 0 ? `<span class="px-2 py-0.5 rounded text-xs bg-yellow-100 text-yellow-700">🟡 ${rupees(ag.b31)}</span>` : '',
@@ -1319,11 +1450,13 @@ function partyCard(p) {
       <p class="text-xl font-bold text-gray-900 ml-2">${rupees(ag.total)}</p>
     </div>
     ${chips ? `<div class="flex gap-1 flex-wrap mb-2" onclick="navigate('partyDetail',{partyId:'${p.id}'})" style="cursor:pointer">${chips}</div>` : ''}
-    <div class="flex items-center justify-between mt-2">
-      <div class="flex gap-4 text-xs text-gray-400">
-        <span>Bill: ${fmtDate(getLastDate(p.id,'bill'))}</span>
-        <span>Pmt: ${fmtDate(getLastDate(p.id,'payment'))}</span>
-      </div>
+    <div class="flex gap-3 text-xs mb-2">
+      ${lastPaidLabel(x)}
+      <span class="text-gray-300">·</span>
+      <span class="text-gray-400">Bill: ${fmtDate(getLastDate(p.id,'bill'))}</span>
+    </div>
+    <div class="flex items-center justify-between gap-2">
+      <div class="flex gap-2 items-center">${partyContactButtons(p)}</div>
       <button onclick="event.stopPropagation();showRecordPaymentModal('${p.id}')"
               class="bg-green-600 text-white text-xs font-semibold px-4 py-1.5 rounded-xl hover:bg-green-700 active:bg-green-800 transition">
         💰 Collect
@@ -1388,6 +1521,7 @@ reg('partyDetail', ({ partyId }) => {
       <button onclick="navigate('partyList')" class="text-gray-400 hover:text-gray-600 text-sm">← Back</button>
       <h2 class="text-xl font-bold">${party?.name||'—'}</h2>
     </div>
+    ${party ? `<div class="flex gap-2 mb-4 items-center">${partyContactButtons(party, 'lg')}</div>` : ''}
 
     <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-5">${agingGrid}</div>
 
@@ -1719,6 +1853,8 @@ function showAddPartyModal() {
         <input type="text" id="ap-name" class="w-full border rounded-xl px-3 py-2 text-sm"></div>
       <div><label class="text-xs text-gray-400 block mb-1">City</label>
         <input type="text" id="ap-city" class="w-full border rounded-xl px-3 py-2 text-sm"></div>
+      <div><label class="text-xs text-gray-400 block mb-1">Phone (for Call / WhatsApp)</label>
+        <input type="tel" id="ap-phone" placeholder="10-digit mobile" class="w-full border rounded-xl px-3 py-2 text-sm"></div>
       <div><label class="text-xs text-gray-400 block mb-1">Salesman</label>
         <select id="ap-sm" class="w-full border rounded-xl px-3 py-2 text-sm">
           ${sms.map(s=>`<option value="${s.id}">${s.name}</option>`).join('')}
@@ -1733,9 +1869,10 @@ function showAddPartyModal() {
 async function submitAddParty() {
   const name = document.getElementById('ap-name').value.trim();
   const city = document.getElementById('ap-city').value.trim();
+  const phone= document.getElementById('ap-phone').value.trim() || null;
   const sid  = document.getElementById('ap-sm').value;
   if (!name) { toast('Enter party name','error'); return; }
-  const { data, error } = await _sb.from('parties').insert({ name, city, salesman_id:sid, status:'active' }).select().single();
+  const { data, error } = await _sb.from('parties').insert({ name, city, phone, salesman_id:sid, status:'active' }).select().single();
   if (error) { toast(error.message,'error'); return; }
   patchCache('parties', data, 'insert');
   closeModal(); toast('Party added'); navigate('parties');
@@ -1751,6 +1888,8 @@ function showEditPartyModal(partyId) {
         <input type="text" id="ep-name" value="${p.name}" class="w-full border rounded-xl px-3 py-2 text-sm"></div>
       <div><label class="text-xs text-gray-400 block mb-1">City</label>
         <input type="text" id="ep-city" value="${p.city||''}" class="w-full border rounded-xl px-3 py-2 text-sm"></div>
+      <div><label class="text-xs text-gray-400 block mb-1">Phone (for Call / WhatsApp)</label>
+        <input type="tel" id="ep-phone" value="${p.phone||''}" placeholder="10-digit mobile" class="w-full border rounded-xl px-3 py-2 text-sm"></div>
       <div><label class="text-xs text-gray-400 block mb-1">Salesman</label>
         <select id="ep-sm" class="w-full border rounded-xl px-3 py-2 text-sm">
           ${sms.map(s=>`<option value="${s.id}" ${p.salesman_id===s.id?'selected':''}>${s.name}</option>`).join('')}
@@ -1818,12 +1957,13 @@ async function deleteParty(partyId) {
 async function submitEditParty(partyId) {
   const name = document.getElementById('ep-name').value.trim();
   const city = document.getElementById('ep-city').value.trim();
+  const phone= document.getElementById('ep-phone').value.trim() || null;
   const sid  = document.getElementById('ep-sm').value;
   const st   = document.getElementById('ep-st').value;
   if (!name) { toast('Enter name','error'); return; }
-  const { error } = await _sb.from('parties').update({ name, city, salesman_id:sid, status:st }).eq('id',partyId);
+  const { error } = await _sb.from('parties').update({ name, city, phone, salesman_id:sid, status:st }).eq('id',partyId);
   if (error) { toast(error.message,'error'); return; }
-  patchCache('parties', { id:partyId, name, city, salesman_id:sid, status:st });
+  patchCache('parties', { id:partyId, name, city, phone, salesman_id:sid, status:st });
   closeModal(); toast('Updated'); navigate('parties');
 }
 
@@ -1904,8 +2044,8 @@ async function submitEditUser(userId) {
 //  WHATSAPP REMINDER
 // ════════════════════════════════════════════════════════════
 function sendWhatsAppReminder(smId) {
-  const sm = APP.profiles.find(p => p.id === smId);
-  if (!sm?.mobile) { toast('No mobile number saved for ' + (sm?.name||'salesman'), 'warn'); return; }
+  const sm = APP.profiles.find(p => p.id === smId) || (ME?.id === smId ? ME : null);
+  if (!sm) { toast('Salesman not found', 'warn'); return; }
 
   const cutoff    = new Date(); cutoff.setDate(cutoff.getDate() - 15);
   const cutoffStr = cutoff.toISOString().slice(0, 10);
@@ -1939,6 +2079,54 @@ function sendWhatsAppReminder(smId) {
   }).join('\n');
 
   const msg = `Hi ${sm.name},\n\n${overdue.length} ${overdue.length===1?'party has':'parties have'} not paid in 15+ days:\n\n${lines}\n\nTotal Overdue: ₹${Math.round(total).toLocaleString('en-IN')}\n\nPlease follow up.\n- Perfect Bathware`;
+  window.open('https://wa.me?text=' + encodeURIComponent(msg), '_blank');
+}
+
+// ════════════════════════════════════════════════════════════
+//  WHATSAPP — ALL PENDING PAYMENTS
+// ════════════════════════════════════════════════════════════
+function sendAllPendingPayments(smId) {
+  // Salesmen don't load the profiles list, so fall back to the logged-in user.
+  // No phone number is needed: wa.me?text= lets the user pick who to send it to.
+  const sm = APP.profiles.find(p => p.id === smId) || (ME?.id === smId ? ME : null);
+  if (!sm) { toast('Salesman not found', 'warn'); return; }
+
+  const pending = APP.parties
+    .filter(p => p.salesman_id === smId)
+    .map(p => {
+      const ag     = calcAging(p.id);
+      const pmts   = APP.txns.filter(t => t.party_id === p.id && t.type === 'payment');
+      const lastTxn= pmts.length ? pmts.reduce((a,c) => a.date > c.date ? a : c) : null;
+      return { name: p.name, out: ag.total, b0: ag.b0, b31: ag.b31, b61: ag.b61, b90: ag.b90,
+               lastPmt: lastTxn?.date||null, lastPmtAmt: lastTxn ? +lastTxn.amount : null };
+    })
+    .filter(x => x.out > 0)
+    .sort((a, b) => b.out - a.out);
+
+  if (!pending.length) { toast('No pending payments for ' + sm.name, 'warn'); return; }
+
+  const total = pending.reduce((s, x) => s + x.out, 0);
+  const d = new Date();
+  const dateStr = d.toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'2-digit'});
+
+  const urgent = pending.filter(x => x.b90 > 0);
+  const overdue = pending.filter(x => x.b90 === 0 && x.b61 > 0);
+  const due     = pending.filter(x => x.b90 === 0 && x.b61 === 0 && x.b31 > 0);
+  const recent  = pending.filter(x => x.b90 === 0 && x.b61 === 0 && x.b31 === 0 && x.b0 > 0);
+
+  const fmt = n => `₹${Math.round(n).toLocaleString('en-IN')}`;
+  const section = (emoji, label, list) => list.length
+    ? `\n${emoji} *${label}*\n` + list.map(x => `• ${x.name} — ${fmt(x.out)}`).join('\n')
+    : '';
+
+  const body = [
+    section('🔴', 'Urgent (90+ days)', urgent),
+    section('🟠', 'Overdue (61–90 days)', overdue),
+    section('🟡', 'Due (31–60 days)', due),
+    section('🟢', 'Recent (0–30 days)', recent),
+  ].filter(Boolean).join('\n');
+
+  const msg = `📋 *Pending | ${sm.name} | ${dateStr}*${body}\n\n*💰 Total: ${fmt(total)} | ${pending.length} parties*\n— Perfect Bathware`;
   window.open('https://wa.me?text=' + encodeURIComponent(msg), '_blank');
 }
 
