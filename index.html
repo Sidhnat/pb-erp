@@ -1411,15 +1411,54 @@ function whatsappParty(partyId) {
 }
 function partyContactButtons(p, size = 'sm') {
   const d = partyPhoneDigits(p);
-  if (!d) return `<span class="text-[11px] text-gray-300">No phone</span>`;
   const cls = size === 'lg'
     ? 'flex-1 text-center py-2 rounded-xl text-sm font-semibold'
     : 'px-3 py-1.5 rounded-xl text-xs font-semibold';
+  if (!d) return `
+    <button onclick="event.stopPropagation();showPartyPhoneModal('${p.id}')"
+       class="${cls} border border-dashed border-gray-300 text-gray-500 hover:bg-gray-50">+ Add phone</button>`;
   return `
     <a href="tel:${d}" onclick="event.stopPropagation()"
        class="${cls} bg-blue-50 text-blue-700 hover:bg-blue-100">📞 Call</a>
     <button onclick="event.stopPropagation();whatsappParty('${p.id}')"
-       class="${cls} bg-emerald-50 text-emerald-700 hover:bg-emerald-100">💬 WhatsApp</button>`;
+       class="${cls} bg-emerald-50 text-emerald-700 hover:bg-emerald-100">💬 WhatsApp</button>
+    ${size === 'lg' ? `<button onclick="showPartyPhoneModal('${p.id}')" title="Edit phone"
+       class="px-3 py-2 rounded-xl text-sm bg-gray-100 text-gray-600 hover:bg-gray-200">✏️</button>` : ''}`;
+}
+
+// Salesmen (and admin) can set a party's phone. Saved through the set_party_phone
+// DB function, which only allows the phone column on the caller's own parties.
+function showPartyPhoneModal(partyId) {
+  const p = APP.parties.find(x => x.id === partyId);
+  if (!p) return;
+  showModal(`
+    <h3 class="text-lg font-bold mb-1">${p.phone ? 'Edit' : 'Add'} Phone</h3>
+    <p class="text-sm text-gray-500 mb-4">${p.name}</p>
+    <div class="space-y-3">
+      <div><label class="text-xs text-gray-400 block mb-1">Mobile number</label>
+        <input type="tel" id="pp-phone" value="${p.phone||''}" placeholder="10-digit mobile" inputmode="tel"
+               onkeydown="if(event.key==='Enter')savePartyPhone('${partyId}')"
+               class="w-full border rounded-xl px-3 py-2 text-sm"></div>
+      ${p.phone ? `<p class="text-xs text-gray-400">Clear the box and save to remove the number.</p>` : ''}
+      <div class="flex gap-2 pt-2">
+        <button onclick="closeModal()" class="flex-1 border rounded-2xl py-2.5 text-sm">Cancel</button>
+        <button onclick="savePartyPhone('${partyId}')" class="flex-1 bg-blue-600 text-white rounded-2xl py-2.5 text-sm font-semibold">Save</button>
+      </div>
+    </div>`);
+  setTimeout(() => document.getElementById('pp-phone')?.focus(), 50);
+}
+
+async function savePartyPhone(partyId) {
+  const phone  = document.getElementById('pp-phone').value.trim() || null;
+  const digits = (phone || '').replace(/\D/g, '');
+  if (phone && (digits.length < 10 || digits.length > 13)) { toast('Enter a valid 10-digit mobile number', 'error'); return; }
+  const { error } = await _sb.rpc('set_party_phone', { p_party_id: partyId, p_phone: phone });
+  if (error) { toast('Save failed: ' + error.message, 'error'); return; }
+  patchCache('parties', { id: partyId, phone });
+  closeModal();
+  toast(phone ? 'Phone saved' : 'Phone removed');
+  if (currentView === 'partyList') renderPartyList();
+  else navigate(currentView, currentParams);
 }
 
 function lastPaidLabel(x) {
